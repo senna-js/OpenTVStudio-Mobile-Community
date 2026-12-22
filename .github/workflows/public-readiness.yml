@@ -1,0 +1,121 @@
+name: Public readiness audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-readiness.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan reachable Git objects and retained artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import collections, hashlib, io, json, os, re, subprocess, urllib.request, urllib.error, urllib.parse, zipfile
+          MAX=100*1024*1024
+          LIMIT=1024*1024*1024
+          counts=collections.Counter(); findings=collections.Counter(); gaps=collections.Counter()
+          scanned=0
+          patterns={
+            'private-key': rb'-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----',
+            'github-token': rb'(?:gh[pousr]_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{35,})',
+            'provider-token': rb'(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{30,}|AIza[0-9A-Za-z_-]{35}|AKIA[A-Z0-9]{16}|[0-9]{8,12}:[A-Za-z0-9_-]{35})',
+            'credential-url': rb'https?://[^\s/@:]+:[^\s/@]+@[^\s/]+',
+          }
+          patterns={k:re.compile(v) for k,v in patterns.items()}
+          bad_name=re.compile(r'(^|/)(?:\.env(?:\.[^/]+)?|id_(?:rsa|ed25519|ecdsa|dsa)|[^/]+\.(?:pem|p12|pfx|key|mobileprovision))$',re.I)
+          def note(kind,origin):
+              findings[kind]+=1
+              if findings[kind]<=20: print('CANDIDATE',kind,origin)
+          def scan(data, origin, name='', depth=0):
+              global scanned
+              counts['files_or_members']+=1
+              if len(data)>MAX or scanned+len(data)>LIMIT:
+                  gaps['byte_limit']+=1; return
+              scanned+=len(data)
+              if bad_name.search(name) and not name.lower().endswith(('.example','.sample','.template')): note('sensitive-filename',origin)
+              for k,p in patterns.items():
+                  for hit in p.finditer(data):
+                      # Exact reviewed synthetic test fixture; other matches still fail.
+                      if k=="credential-url" and hashlib.sha256(data).hexdigest()=="e5d6b058f2e1138fb5841787b8f78139ccc6644c596f9f670be2872c28ac2ff9" and hashlib.sha256(hit.group()).hexdigest()=="9e7971d230bbb168edd68316a5fe681489c475f7ae1193821aae32b04d9697a9":
+                          counts["verified_test_fixture_matches"]+=1; continue
+                      note(k,origin)
+              if data.startswith(b'PK\x03\x04'):
+                  if depth>=3: gaps['nested_limit']+=1; return
+                  try:
+                      with zipfile.ZipFile(io.BytesIO(data)) as z:
+                          for ix,info in enumerate(z.infolist()):
+                              if info.is_dir(): continue
+                              if info.file_size>MAX or scanned+info.file_size>LIMIT:
+                                  gaps['archive_byte_limit']+=1; continue
+                              scan(z.read(info), origin+'/member-'+str(ix), info.filename, depth+1)
+                  except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError): gaps['unreadable_archive']+=1
+          def git(*args): return subprocess.check_output(['git',*args])
+          refs=git('for-each-ref','--format=%(refname)','refs/remotes','refs/tags').splitlines()
+          counts['refs']=len(refs)
+          commits=git('rev-list','--all').splitlines(); counts['commits']=len(commits)
+          for sha in commits:
+              raw=git('cat-file','commit',sha.decode()); scan(raw,'commit-'+sha[:12].decode())
+          emails=set(git('log','--all','--format=%ae%n%ce').splitlines())
+          for e in emails:
+              if b"@" not in e: continue
+              domain=e.rsplit(b"@",1)[1].lower()
+              if domain==b"users.noreply.github.com": counts["github_noreply_addresses"]+=1
+              elif domain==b"github.com": counts["github_domain_addresses"]+=1
+              elif domain.endswith((b".invalid",b".test",b".example",b".local")) or domain in (b"example.com",b"example.org",b"localhost"): counts["synthetic_or_local_addresses"]+=1
+              else: counts["other_commit_email_addresses"]+=1
+          objects=git('rev-list','--objects','--all').splitlines()
+          for line in objects:
+              sha,_,name=line.partition(b' '); sha=sha.decode()
+              if git('cat-file','-t',sha).strip()!=b'blob': continue
+              counts['git_blobs']+=1
+              if int(git('cat-file','-s',sha))>MAX: gaps['large_git_blob']+=1; continue
+              scan(git('cat-file','blob',sha),'blob-'+sha[:12],name.decode(errors='replace'))
+          print('Git objects checked',dict(counts))
+          BASE='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']
+          headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'Public-Readiness-Audit'}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(path):
+              with opener.open(urllib.request.Request(BASE+path,headers=headers),timeout=30) as r:
+                  return json.load(r)
+          try:
+              for page in range(1,11):
+                  items=get('/actions/artifacts?per_page=100&page='+str(page))['artifacts']
+                  for a in items:
+                      counts['artifacts_listed']+=1
+                      if a.get('expired'): counts['expired_artifacts']+=1; continue
+                      if a['size_in_bytes']>MAX or scanned+a['size_in_bytes']>LIMIT: gaps['artifact_byte_limit']+=1; continue
+                      aid=int(a['id']); origin='artifact-'+str(aid)
+                      try:
+                          try:
+                              with opener.open(urllib.request.Request(BASE+'/actions/artifacts/'+str(aid)+'/zip', headers=headers),timeout=30) as r: data=r.read(MAX+1)
+                          except urllib.error.HTTPError as e:
+                              if e.code not in (301,302,303,307,308): raise
+                              u=e.headers.get('Location',''); p=urllib.parse.urlsplit(u)
+                              if p.scheme!='https' or not p.hostname or not p.hostname.endswith(('.blob.core.windows.net','.actions.githubusercontent.com','.githubusercontent.com','.github.com')): raise ValueError('unexpected artifact host')
+                              with opener.open(urllib.request.Request(u,headers={'User-Agent':'Public-Readiness-Audit'}),timeout=60) as r: data=r.read(MAX+1)
+                          if len(data)>MAX: gaps['artifact_byte_limit']+=1; continue
+                          if not data.startswith(b'PK\x03\x04'): gaps['invalid_artifact']+=1; continue
+                          counts['artifacts_downloaded']+=1; scan(data,origin)
+                      except Exception: gaps['artifact_download_failed']+=1; print('ARTIFACT UNAVAILABLE',aid)
+                  if len(items)<100: break
+              else: gaps['artifact_page_limit']+=1
+          except Exception: gaps['artifact_listing_failed']+=1
+          print('SUMMARY',json.dumps(dict(counts),sort_keys=True))
+          print('FINDINGS',dict(findings),'COVERAGE_GAPS',dict(gaps),'BYTES',scanned)
+          print('Heuristic scan only: no matched values, no raw file data, no execution of contributed code. Image pixels, arbitrary obfuscated secrets and expired artifacts are not covered.')
+          if findings or gaps: raise SystemExit(1)
+          PY

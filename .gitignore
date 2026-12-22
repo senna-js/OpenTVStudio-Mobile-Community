@@ -1,0 +1,17 @@
+build/
+dist/
+*.xcodeproj/
+.DS_Store
+*.ipa
+.env*
+# Credentials, signed packages, local data and generated archives
+.ssh/
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+*.zip
+*.xcuserstate
+xcuserdata/
+DerivedData/

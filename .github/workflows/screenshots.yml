@@ -1,0 +1,109 @@
+name: Capture native simulator screenshots
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/screenshots.yml
+      - App/**
+      - project.yml
+permissions:
+  contents: read
+jobs:
+  screenshots:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare tracked app and seed debug-only demo
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('App/UI/StudioApp.swift')
+          s=p.read_text()
+          if 'ScreenshotFixture.install(store)' not in s:
+              s=s.replace('@State private var renameName=""','@State private var renameName=""'+chr(10)+'    @State private var demoPrepared=false')
+              s=s.replace('.sheet(isPresented:$isSettings){SettingsScreen()}',''' .onAppear {
+                  #if DEBUG
+                  if !demoPrepared, ScreenshotFixture.enabled { demoPrepared=true; ScreenshotFixture.install(store); if let page=ScreenshotFixture.page {tab=page} }
+                  #endif
+              }
+              .sheet(isPresented:$isSettings){SettingsScreen()}''',1)
+              p.write_text(s)
+              p=Path('App/UI/DirectorScreen.swift'); s=p.read_text()
+              s=s.replace('.sheet(isPresented:$showComfy){ComfyScreen()}',''' .onAppear {
+                  #if DEBUG
+                  if ScreenshotFixture.requested("comfy"){showComfy=true}; if ScreenshotFixture.requested("settings"){showSettings=true}
+                  #endif
+              }
+              .sheet(isPresented:$showComfy){ComfyScreen()}''',1);p.write_text(s)
+              Path('App/UI/ScreenshotFixture.swift').write_text('''#if DEBUG
+          import SwiftUI
+          import UIKit
+          @MainActor enum ScreenshotFixture {
+              static var enabled:Bool { ProcessInfo.processInfo.arguments.contains("--demo-screen") }
+              static func requested(_ name:String)->Bool { ProcessInfo.processInfo.arguments.contains(name) }
+              static var page:SectionTab? {
+                  if requested("canvas"){return .canvas};if requested("storyboard"){return .story};if requested("assets"){return .assets};if requested("timeline"){return .edit};if requested("director") || requested("comfy") || requested("settings"){return .director};return nil
+              }
+              static func install(_ store:StudioStore) {
+                  guard enabled else{return}
+                  if let existing=store.projects.first(where:{$0.meta.name=="Demo: Neon Rain"}) {store.selectedID=page==nil ? nil:existing.id;return}
+                  store.create(name:"Demo: Neon Rain",ratio:"9:16")
+                  guard let pid=store.selectedID else{return}
+                  var assets:[MediaAsset]=[]
+                  for i in 0..<3 {
+                      let rel="assets/image/demo-"+String(i)+".png"
+                      let img=UIGraphicsImageRenderer(size:CGSize(width:480,height:720)).image{ctx in
+                          UIColor(red:0.035,green:0.10,blue:0.15,alpha:1).setFill();ctx.fill(CGRect(x:0,y:0,width:480,height:720))
+                          for j in 0..<10 {let h=CGFloat(120+(j*37+i*19)%290);let x=CGFloat(j*49);UIColor(red:0.025,green:0.05,blue:0.08,alpha:1).setFill();ctx.fill(CGRect(x:x,y:540-h,width:42,height:h));UIColor(red:0.17,green:0.68,blue:0.61,alpha:1).setFill();ctx.fill(CGRect(x:x+8,y:560-h,width:9,height:4))}
+                          UIColor.white.withAlphaComponent(0.23).setStroke();let lines=UIBezierPath();for j in 0..<90 {let x=CGFloat((j*59)%480),y=CGFloat((j*137)%720);lines.move(to:CGPoint(x:x,y:y));lines.addLine(to:CGPoint(x:x-5,y:y+18))};lines.lineWidth=1;lines.stroke()
+                      }
+                      if let u=try? Disk.asset(rel,projectId:pid),let data=img.pngData(){do{try Disk.fm.createDirectory(at:u.deletingLastPathComponent(),withIntermediateDirectories:true);try data.write(to:u);assets.append(MediaAsset(relativePath:rel,kind:"image",name:"Keyframe 0"+String(i+1)+".png",sizeBytes:data.count))}catch{}}
+                  }
+                  store.mutate{p in
+                      p.assets=assets
+                      var script=Node.make(.script,x:24,y:30);script.data.label="Neon Rain / Script";script.data.prompt="A detective follows a signal in a rain-soaked city."
+                      var image=Node.make(.image,x:245,y:30);image.data.label="City keyframe";image.data.outputAssets=Array(assets.prefix(1));image.data.status="completed"
+                      var motion=Node.make(.video,x:245,y:210);motion.data.label="Motion / Tracking shot";motion.data.durationSec=4
+                      var edit=Node.make(.editor,x:24,y:210);edit.data.label="Final timeline"
+                      script.data.scriptShots=[Shot(index:1,title:"Rooftop signal",scene:"Night skyline",camera:"Slow push-in",visualPrompt:"A detective sees a mysterious light.",durationSec:4,imageNodeId:image.id),Shot(index:2,title:"Rain-soaked alley",scene:"Old city",camera:"Tracking shot",visualPrompt:"The detective follows the signal.",durationSec:4),Shot(index:3,title:"Transmission",scene:"Control room",camera:"Close-up",visualPrompt:"A message appears on a terminal.",durationSec:4)]
+                      var t=Timeline(aspectRatio:"9:16",fps:24,resolution:"1080p")
+                      t.clips=assets.enumerated().map{i,a in Clip(label:a.name,track:.video,assetPath:a.relativePath,kind:"image",startSec:Double(i)*4,durationSec:4)};t.subtitles=[Subtitle(text:"The city never sleeps.",startSec:1,endSec:3)];edit.data.editorTimeline=t
+                      p.canvases[0].nodes=[script,image,motion,edit];p.canvases[0].edges=[Edge(source:script.id,target:image.id),Edge(source:image.id,target:motion.id),Edge(source:motion.id,target:edit.id)]
+                  }
+                  if page==nil{store.selectedID=nil}
+              }
+          }
+          #endif
+          ''')
+          PY
+      - name: Build native simulator app
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c 'import sys,json; ds=[d for k,v in json.load(sys.stdin)["devices"].items() if "iOS" in k for d in v if d["name"].startswith("iPhone")]; print(min(ds,key=lambda d:(d["name"]!="iPhone 15 Pro Max","Pro Max" not in d["name"]))["udid"])')
+          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$SIM_ID" || true
+          xcodebuild build -scheme OpenTVStudio -configuration Debug -sdk iphonesimulator -destination "platform=iOS Simulator,id=$SIM_ID" -derivedDataPath build/screenshots CODE_SIGNING_ALLOWED=NO
+          xcrun simctl bootstatus "$SIM_ID" -b
+          xcrun simctl install "$SIM_ID" build/screenshots/Build/Products/Debug-iphonesimulator/OpenTVStudio.app
+      - name: Capture individual screens
+        run: |
+          mkdir -p screenshots
+          xcrun simctl status_bar "$SIM_ID" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState discharging --batteryLevel 100 || true
+          xcrun simctl list devices booted > screenshots/simulator.txt
+          for screen in home canvas storyboard assets timeline director comfy settings; do
+            xcrun simctl terminate "$SIM_ID" com.opentvstudio.mobile || true
+            xcrun simctl launch "$SIM_ID" com.opentvstudio.mobile --demo-screen "$screen"
+            sleep 3
+            xcrun simctl io "$SIM_ID" screenshot "screenshots/$screen.png"
+          done
+          xcrun simctl terminate "$SIM_ID" com.opentvstudio.mobile || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenTVStudio-Simulator-Screenshots
+          path: screenshots/
+          if-no-files-found: error
